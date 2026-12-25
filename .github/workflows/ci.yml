@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - initial
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@v16
+
+      - uses: DeterminateSystems/magic-nix-cache-action@v9
+
+      - name: Format check
+        run: nix fmt -- --fail-on-change
+
+      - name: Deadnix
+        run: nix run --inputs-from . nixpkgs#deadnix -- --fail .
+
+      - name: Flake check
+        run: nix flake check
