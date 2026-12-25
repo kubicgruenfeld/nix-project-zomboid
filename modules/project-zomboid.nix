@@ -9,6 +9,7 @@ let
   cfg = config.services.project-zomboid;
   workshopAppId = "108600";
   enabledServers = lib.filterAttrs (_: s: s.enable) cfg.servers;
+  defaultPzmonitorPkg = pkgs.callPackage ../packages/pzmonitor.nix { };
 
   scriptsPkg = pkgs.stdenvNoCC.mkDerivation {
     pname = "nix-project-zomboid-scripts";
@@ -479,6 +480,58 @@ let
           default = "2min";
           description = "Systemd `TimeoutStopSec` (allows graceful RCON `save` + `quit` to finish).";
         };
+
+        monitoring = {
+          prometheusPort = lib.mkOption {
+            type = lib.types.nullOr lib.types.port;
+            default = null;
+            example = 9105;
+            description = ''
+              Optional port for Project Zomboid Build 42's built-in Prometheus endpoint
+              (appends `-DprometheusPort=<port>` to `ProjectZomboid64.json`).
+              Never opened in the firewall automatically.
+            '';
+          };
+
+          pzmonitor = {
+            enable = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = "Run pzmonitor (Prometheus exporter via RCON and optional players.db) for this instance.";
+            };
+
+            package = lib.mkOption {
+              type = lib.types.package;
+              default = defaultPzmonitorPkg;
+              defaultText = lib.literalExpression "pkgs.callPackage ../packages/pzmonitor.nix { }";
+              description = "The pzmonitor package to use.";
+            };
+
+            listenAddress = lib.mkOption {
+              type = lib.types.str;
+              default = "127.0.0.1:9101";
+              example = "0.0.0.0:9101";
+              description = "Listen address for pzmonitor's HTTP `/metrics` and `/healthz` endpoints.";
+            };
+
+            logLevel = lib.mkOption {
+              type = lib.types.enum [
+                "debug"
+                "info"
+                "warn"
+                "error"
+              ];
+              default = "info";
+              description = "Log level for pzmonitor.";
+            };
+
+            playersDb = lib.mkOption {
+              type = lib.types.bool;
+              default = true;
+              description = "Point pzmonitor at `<dataDir>/Zomboid/Saves/Multiplayer/<serverName>/players.db` to export character metrics.";
+            };
+          };
+        };
       };
     };
 
@@ -529,6 +582,14 @@ let
         else
           lib.foldl' (a: b: if b > a then b else a) 0 s.restartWarningTimes;
 
+      jvmWithMonitoring = s.jvm // {
+        extraVmArgs =
+          s.jvm.extraVmArgs
+          ++ lib.optional (
+            s.monitoring.prometheusPort != null
+          ) "-DprometheusPort=${toString s.monitoring.prometheusPort}";
+      };
+
       configFile = pkgs.writeText "${unitName}-config.json" (
         builtins.toJSON {
           inherit unitName workshopAppId iniSettings;
@@ -553,8 +614,8 @@ let
             autoDiscoverMods
             modIdPrefix
             extraArgs
-            jvm
             ;
+          jvm = jvmWithMonitoring;
           rconPort = s.ports.rcon;
           dataDir = toString s.dataDir;
           steamcmdBin = "${pkgs.steamcmd}/bin/steamcmd";
@@ -596,7 +657,11 @@ let
         ++ (lib.mapAttrsToList (relPath: spec: {
           assertion = (spec.text != null) != (spec.source != null);
           message = "services.project-zomboid.servers.${name}.extraFiles.\"${relPath}\" must set exactly one of 'text' or 'source'.";
-        }) s.extraFiles);
+        }) s.extraFiles)
+        ++ lib.optional s.monitoring.pzmonitor.enable {
+          assertion = s.rconPasswordFile != null;
+          message = "services.project-zomboid.servers.${name}.monitoring.pzmonitor.enable requires rconPasswordFile to be set.";
+        };
 
       tmpfilesRules = [
         "d ${toString s.dataDir} 0750 ${s.user} ${s.group} -"
@@ -696,12 +761,58 @@ let
           TimeoutStartSec = "${toString (maxWarningSec + 120)}s";
         };
       };
+
+      pzmonitorService = {
+        description = "pzmonitor Prometheus exporter for Project Zomboid (${s.serverName})";
+        after = [
+          "network-online.target"
+          "${unitName}.service"
+        ];
+        wants = [ "network-online.target" ];
+        wantedBy = [ "multi-user.target" ];
+
+        environment = {
+          PZMONITOR_RCON_HOST = "127.0.0.1";
+          PZMONITOR_RCON_PORT = toString s.ports.rcon;
+          PZMONITOR_LISTEN_ADDR = s.monitoring.pzmonitor.listenAddress;
+          PZMONITOR_LOG_LEVEL = s.monitoring.pzmonitor.logLevel;
+        }
+        // lib.optionalAttrs s.monitoring.pzmonitor.playersDb {
+          PZMONITOR_PLAYERS_DB = "${toString s.dataDir}/Zomboid/Saves/Multiplayer/${s.serverName}/players.db";
+        };
+
+        script = ''
+          export PZMONITOR_RCON_PASSWORD="$(tr -d '\r\n' < ${lib.escapeShellArg (toString s.rconPasswordFile)})"
+          exec ${lib.getExe s.monitoring.pzmonitor.package}
+        '';
+
+        serviceConfig = {
+          Type = "simple";
+          User = s.user;
+          Group = s.group;
+          Restart = "always";
+          RestartSec = 5;
+
+          NoNewPrivileges = true;
+          PrivateTmp = true;
+          ProtectSystem = "strict";
+          ProtectHome = true;
+          ProtectKernelTunables = true;
+          ProtectKernelModules = true;
+          ProtectControlGroups = true;
+          RestrictRealtime = true;
+          RestrictSUIDSGID = true;
+          LockPersonality = true;
+          ReadOnlyPaths = [ (toString s.dataDir) ];
+        };
+      };
     };
 
   builtServers = lib.mapAttrs mkServer enabledServers;
   updateCheckServers = lib.filterAttrs (
     _: s: s.autoUpdate && s.autoUpdateCheckTime != null
   ) enabledServers;
+  pzmonitorServers = lib.filterAttrs (_: s: s.monitoring.pzmonitor.enable) enabledServers;
 in
 {
   options.services.project-zomboid.servers = lib.mkOption {
@@ -769,7 +880,10 @@ in
       // (lib.mapAttrs' (
         name: _:
         lib.nameValuePair "project-zomboid-${name}-update-check" builtServers.${name}.updateCheckService
-      ) updateCheckServers);
+      ) updateCheckServers)
+      // (lib.mapAttrs' (
+        name: _: lib.nameValuePair "project-zomboid-${name}-pzmonitor" builtServers.${name}.pzmonitorService
+      ) pzmonitorServers);
 
     systemd.timers = lib.mapAttrs' (
       name: _:

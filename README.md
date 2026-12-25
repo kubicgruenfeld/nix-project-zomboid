@@ -101,6 +101,15 @@ Each attribute under `services.project-zomboid.servers` gets its own system user
     extraFiles."Lua/example_mod.ini".text = ''
       enabled=true
     '';
+
+    # Optional Prometheus metrics (pzmonitor via RCON/players.db + Build 42's built-in endpoint)
+    monitoring = {
+      prometheusPort = 9105;
+      pzmonitor = {
+        enable = true;
+        listenAddress = "127.0.0.1:9101";
+      };
+    };
   };
 }
 ```
