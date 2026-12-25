@@ -33,6 +33,7 @@
               exec python3 ${./scripts/rcon.py} "$@"
             '';
           };
+          pzmonitor = pkgs.callPackage ./packages/pzmonitor.nix { };
           default = self.packages.${system}.pz-rcon;
         }
       );
@@ -95,6 +96,10 @@
                     workshopItems = [ "2169435993" ];
                     autoUpdateCheckTime = "04:00";
                     extraFiles."Lua/custom.ini".text = "enabled=true\n";
+                    monitoring = {
+                      prometheusPort = 9105;
+                      pzmonitor.enable = true;
+                    };
                   };
                 };
               }
